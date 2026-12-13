@@ -14,10 +14,9 @@ import re
 import shutil
 import subprocess
 import sys
+import tomllib
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
-
-import tomllib
 
 try:
     import fcntl
