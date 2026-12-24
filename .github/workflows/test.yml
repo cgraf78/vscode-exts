@@ -20,7 +20,7 @@ jobs:
     # The full shared matrix supplies current Python on Linux, macOS, and
     # Termux. WSL's Windows process boundary is covered by deterministic command
     # fixtures because GitHub does not provide a native WSL hosted runner.
-    uses: cgraf78/actions/.github/workflows/shell-ci.yml@8740a773bbf3470175649ed1cbd7db69b19f0a68
+    uses: cgraf78/actions/.github/workflows/shell-ci.yml@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
     with:
       matrix-set: full
       profiles: base,python
@@ -46,4 +46,4 @@ jobs:
       # GitHub resolves literal `uses:` refs before a job can read repository
       # files, so the lock cannot be interpolated. This gate verifies every
       # unavoidable reusable-workflow ref matches the reviewed dependency pin.
-      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@8740a773bbf3470175649ed1cbd7db69b19f0a68
+      - uses: cgraf78/actions/.github/actions/verify-consumer-sync@a7a8250a3d67e5e74cab10e2eb738d3e0cad0fe6
