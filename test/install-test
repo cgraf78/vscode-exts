@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # install-test — checkout-backed installation and overwrite safety.
 
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
 set -u
 
 TEST_DIR=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)

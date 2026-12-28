@@ -48,6 +48,13 @@ additive: it never uninstalls anything.
 
 ## Test isolation
 
+- Each `*-test` file loads `test/lib/clean-env.sh` as its first command. It
+  starts the suite once more with listed variables only, a `HOME` below which
+  nothing can exist, no live tmux or Herdr server and, on Linux, no way to
+  become root. The file comes from `test-start/` of cgraf78/actions by
+  `consumer-ci/sync.sh`; never edit the copy. A variable that the tests need
+  belongs into `test/lib/clean-env.conf`. CI refuses a changed copy and a suite
+  that does not load it first.
 - Fake editor CLIs go in the suite's `$work/bin`, and fake extension and VS
   Code Server trees under `$work/home`, selected with `--home`. Point
   `XDG_CACHE_HOME` and `XDG_CONFIG_HOME` under the suite root too.
