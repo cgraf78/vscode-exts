@@ -3,6 +3,7 @@ program	install.sh
 program	scripts/checkout-installer.conf
 program	support/install-checkout.sh
 program	test/install-test
+program	test/lib/clean-env.sh
 program	test/lib/test.sh
 program	test/run
 program	test/vscode-exts-test

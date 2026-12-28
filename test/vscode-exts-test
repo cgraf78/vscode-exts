@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # vscode-exts-test — VS Code extension manifest and resolver behavior.
 
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
 set -euo pipefail
 export NO_COLOR=1
 
