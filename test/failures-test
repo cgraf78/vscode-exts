@@ -176,7 +176,7 @@ case "$*" in *--install-extension*) printf 'Failed Installing Extensions: x\n' >
 SH
 _run
 _assert_contains "failed installs: the summary is shown when there is nothing else" \
-  "example.one: Failed Installing Extensions: x" "$warnings"
+  "example.one, example.two: Failed Installing Extensions: x" "$warnings"
 
 _case silent
 _editor "$home/bin/code" local <<'SH'
@@ -184,7 +184,7 @@ case "$*" in *--install-extension*) exit 7 ;; esac
 SH
 _run
 _assert_contains "failed installs: a silent failure shows its status" \
-  "failed to install example.two: exit 7" "$warnings"
+  "failed to install example.one, example.two: exit 7" "$warnings"
 
 _case control
 _editor "$home/bin/code" local <<'SH'
@@ -194,8 +194,8 @@ esac
 SH
 _run
 _assert_eq "warnings: output of the editor cannot control the terminal" \
-  "warning: b-local: failed to install example.one: red  text  and  cmore" \
-  "$(head -n 1 <<<"$warnings")"
+  "warning: b-local: failed to install example.one, example.two: red  text  and  cmore" \
+  "$warnings"
 
 printf '[bundle.common]\nextensions = ["example.\204"]\n' >"$home/extensions.toml"
 _run

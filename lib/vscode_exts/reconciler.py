@@ -43,10 +43,10 @@ END_SECONDS = 5.0
 
 # Error output that VS Code prints beside the cause of a failure: a summary that
 # only repeats the extension ID, a usage hint, stack frames, and Node's own
-# deprecation notices.
+# deprecation notices and version.
 UNINFORMATIVE_ERROR_RE = re.compile(
     r"Failed Installing Extensions:|Make sure you use the full extension ID"
-    r"|at |\(node:\d+\)|\(Use `"
+    r"|at |\(node:\d+\)|\(Use `|Node\.js v\d"
 )
 # Escape sequences and other control characters in output that is shown again.
 CONTROL_RE = re.compile(
@@ -97,6 +97,8 @@ class Target:
     extensions_dir_arg: str | None = None
     env: tuple[tuple[str, str], ...] = ()
     cwd: Path | None = None
+    # What the editor listed when it was tried out, without our lock.
+    installed: Mapping[str, str | None] | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -468,9 +470,9 @@ def _resolve_wsl_windows_target(profile: Profile) -> Target | None:
             # path in this invocation is local to Windows, not WSL UNC state.
             cwd=windows_home,
         )
-        if _can_list_extensions(target):
-            return target
-        warn(f"{profile.name}: cannot list extensions with {_command_display(target.command)}")
+        installed = _list_extensions(target)
+        if installed is not None:
+            return dataclasses.replace(target, installed=installed)
 
     return None
 
@@ -781,9 +783,9 @@ def _resolve_remote_target(profile: Profile, home: Path) -> Target | None:
         target = Target(
             profile=profile, command=candidate.command, extensions_dir=root / "extensions"
         )
-        if _can_list_extensions(target):
-            return target
-        warn(f"{profile.name}: cannot list extensions with {_command_display(candidate.command)}")
+        installed = _list_extensions(target)
+        if installed is not None:
+            return dataclasses.replace(target, installed=installed)
 
     return None
 
@@ -826,13 +828,6 @@ def _product_version(path: Path) -> tuple[int, ...]:
     return tuple(parts)
 
 
-def _can_list_extensions(target: Target) -> bool:
-    result = _run_code(target, ["--list-extensions", "--show-versions"])
-    if result is None:
-        return False
-    return _extension_listing_succeeded(target, result)
-
-
 def _extension_listing_succeeded(target: Target, result: subprocess.CompletedProcess[str]) -> bool:
     """Reject IPC-only shims that print an error but incorrectly exit zero."""
 
@@ -848,14 +843,17 @@ def _extension_listing_succeeded(target: Target, result: subprocess.CompletedPro
     return re.fullmatch(r"\d+\.\d+\.\d+(?:[-+].*)?", first_line) is not None
 
 
-def installed_extensions(target: Target) -> dict[str, str | None] | None:
+def _list_extensions(target: Target) -> dict[str, str | None] | None:
     """Return installed extension versions keyed by lower-case extension ID."""
 
     result = _run_code(target, ["--list-extensions", "--show-versions"])
     if result is None:
         return None
     if not _extension_listing_succeeded(target, result):
-        warn(f"{target.profile.name}: failed to list extensions: {_stderr_summary(result)}")
+        warn(
+            f"{target.profile.name}: failed to list extensions with "
+            f"{_command_display(target.command)}: {_stderr_summary(result)}"
+        )
         return None
 
     installed: dict[str, str | None] = {}
@@ -871,7 +869,7 @@ def installed_extensions(target: Target) -> dict[str, str | None] | None:
     return installed
 
 
-def needs_install(spec: ExtensionSpec, installed: dict[str, str | None]) -> bool:
+def needs_install(spec: ExtensionSpec, installed: Mapping[str, str | None]) -> bool:
     if spec.extension_id not in installed:
         return True
     # Unpinned specs express minimum presence, not freshness. Pinned specs are
@@ -883,41 +881,64 @@ def needs_install(spec: ExtensionSpec, installed: dict[str, str | None]) -> bool
 def install_profile(target: Target) -> None:
     """Install missing extensions for one resolved target."""
 
+    # An editor that was tried out has listed its extensions already. Nearly every
+    # run finds nothing to do, and each start of the editor takes about a second.
+    if target.installed is not None and not _missing(target.profile, target.installed):
+        return
+
     with extension_lock(target.extensions_dir) as locked:
         if not locked:
             warn(f"{target.profile.name}: extension directory is locked; skipping")
             return
 
-        installed = installed_extensions(target)
+        installed = _list_extensions(target)
         if installed is None:
             return
 
         # This manifest is intentionally not a lockfile. Preserve anything the
         # user installed by hand, and only ask VS Code to install missing or
         # version-mismatched declared extensions.
-        target.extensions_dir.mkdir(parents=True, exist_ok=True)
-        missing = [spec for spec in target.profile.extensions if needs_install(spec, installed)]
+        missing = _missing(target.profile, installed)
         # In a fixed order, extensions that fail slowly every time could use up the
         # time of every run, and those behind them would never have their turn.
         random.shuffle(missing)
+        failures: list[tuple[ExtensionSpec, str]] = []
         last_success = time.monotonic()
-        for spec in missing:
-            if time.monotonic() - last_success > NO_PROGRESS_SECONDS:
-                warn(
-                    f"{target.profile.name}: nothing could be installed for "
-                    f"{NO_PROGRESS_SECONDS / 60:.0f} minutes; stopping, the next run goes on"
-                )
-                return
-            result = _run_code(target, ["--install-extension", spec.install_arg()])
-            if result is None:
-                continue
-            if result.returncode == 0:
-                last_success = time.monotonic()
-            else:
-                warn(
-                    f"{target.profile.name}: failed to install {spec.install_arg()}: "
-                    f"{_stderr_summary(result)}"
-                )
+        try:
+            for spec in missing:
+                if time.monotonic() - last_success > NO_PROGRESS_SECONDS:
+                    warn(
+                        f"{target.profile.name}: nothing could be installed for "
+                        f"{NO_PROGRESS_SECONDS / 60:.0f} minutes; stopping, the next run goes on"
+                    )
+                    return
+                result = _run_code(target, ["--install-extension", spec.install_arg()])
+                if result is None:
+                    continue
+                if result.returncode == 0:
+                    last_success = time.monotonic()
+                else:
+                    failures.append((spec, _stderr_summary(result)))
+        finally:
+            _warn_failed_installs(target.profile, failures)
+
+
+def _missing(profile: Profile, installed: Mapping[str, str | None]) -> list[ExtensionSpec]:
+    return [spec for spec in profile.extensions if needs_install(spec, installed)]
+
+
+def _warn_failed_installs(profile: Profile, failures: Sequence[tuple[ExtensionSpec, str]]) -> None:
+    """Warn once per cause: without a network every extension fails alike."""
+
+    by_cause: dict[str, list[tuple[ExtensionSpec, str]]] = {}
+    for spec, cause in failures:
+        # The cause names the extension, in the spelling of the gallery.
+        shared = re.sub(re.escape(spec.extension_id), "*", cause, flags=re.IGNORECASE)
+        by_cause.setdefault(shared, []).append((spec, cause))
+    for shared, group in by_cause.items():
+        names = ", ".join(sorted(spec.install_arg() for spec, _ in group))
+        cause = shared if len(group) > 1 else group[0][1]
+        warn(f"{profile.name}: failed to install {names}: {cause}")
 
 
 @contextlib.contextmanager
@@ -1143,7 +1164,8 @@ def _stderr_summary(result: subprocess.CompletedProcess[str]) -> str:
     if not lines:
         return f"exit {result.returncode}"
     causes = [line for line in lines if not UNINFORMATIVE_ERROR_RE.match(line)]
-    return (causes or lines)[-1]
+    errors = [line for line in causes if re.match(r"\w*Error\b", line)]
+    return (errors or causes or lines)[-1]
 
 
 def run(manifests: Sequence[Path], home: Path) -> int:
