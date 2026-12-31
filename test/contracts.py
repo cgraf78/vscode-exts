@@ -69,12 +69,12 @@ def profile(channel: str = "stable", scope: str = "local") -> reconciler.Profile
 class Home:
     """A home folder with a fake local editor and a manifest."""
 
-    def __init__(self, name: str, *extensions: str) -> None:
+    def __init__(self, name: str, *extensions: str, scope: str = "local") -> None:
         self.path = WORK / name
         self.path.mkdir()
         self.editor(self.path / "bin" / "code")
         self.manifest = self.path / "extensions.toml"
-        self.manifest.write_text(manifest(*extensions), encoding="utf-8")
+        self.manifest.write_text(manifest(*extensions, scope=scope), encoding="utf-8")
 
     def editor(self, path: Path, text: str | None = None) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -167,6 +167,57 @@ class Installs(unittest.TestCase):
             setting = {} if value is None else {"VSCODE_EXTS_TIMEOUT_SECONDS": value}
             with self.subTest(value), mock.patch.dict(os.environ, setting):
                 self.assertEqual(reconciler._cli_timeout_seconds(), expected)
+
+    def test_a_server_with_everything_installed_is_asked_once(self) -> None:
+        home = Home("once", "pub.one", scope="remote")
+        server = home.path / ".vscode-server" / "cli" / "servers" / "Stable-one" / "server"
+        home.editor(server / "bin" / "code-server")
+        (server / "product.json").write_text('{"version":"1.100.0"}')
+        (home.path / "list").write_text("pub.one@1.0.0\n")
+        self.assertEqual(home.run(), (0, ""))
+        self.assertEqual(len(home.lines("calls")), 1)
+        # What was seen without the lock can be old by the time of an install.
+        (home.path / "list").write_text("other.mine@1.0.0\n")
+        self.assertEqual(home.run(), (0, ""))
+        self.assertEqual(
+            [line.split()[2] for line in home.lines("calls")[1:]],
+            ["--list-extensions", "--list-extensions", "--install-extension"],
+        )
+
+    def test_a_crash_of_node_shows_its_error(self) -> None:
+        output = (
+            "node:internal/modules/cjs/loader:1386\n  throw err;\n  ^\n\n"
+            "Error: Cannot find module '/server/out/server-main.js'\n"
+            "    at Function._resolveFilename (node:internal/modules/cjs/loader:1383:15)\n"
+            "    at node:internal/main/run_main_module:36:49 {\n"
+            "  code: 'MODULE_NOT_FOUND',\n  requireStack: []\n}\n\nNode.js v22.15.1\n"
+        )
+        result = subprocess.CompletedProcess([], 1, "", output)
+        self.assertEqual(
+            reconciler._stderr_summary(result),
+            "Error: Cannot find module '/server/out/server-main.js'",
+        )
+
+    def test_equal_failures_are_one_warning(self) -> None:
+        home = Home("equal", "Pub.One", "pub.two@2.0.0", "pub.three", "pub.four")
+        (home.path / "install").write_text(
+            """case "$extension" in
+  pub.three) echo "Extension 'pub.three' not found." >&2 ;;
+  *) echo "Error while installing extension ${extension%@*}: no network" >&2 ;;
+esac
+exit 1
+"""
+        )
+        status, warnings = home.run()
+        self.assertEqual(status, 0)
+        self.assertEqual(
+            sorted(warnings.splitlines()),
+            [
+                "warning: one: failed to install Pub.One, pub.four, pub.two@2.0.0: "
+                "Error while installing extension *: no network",
+                "warning: one: failed to install pub.three: Extension 'pub.three' not found.",
+            ],
+        )
 
 
 class StuckCommands(unittest.TestCase):

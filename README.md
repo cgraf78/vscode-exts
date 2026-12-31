@@ -175,6 +175,10 @@ For each resolved target, `vscode-exts`:
 3. installs missing declarations and mismatched pins; and
 4. leaves undeclared and already-satisfied extensions unchanged.
 
+A VS Code Server, and VS Code on Windows, is asked for its inventory once
+before, to see whether it works. When nothing is missing, the run ends there,
+without the lock. Extensions that fail for the same reason share one warning.
+
 Locks live under `$XDG_CACHE_HOME/vscode-exts/locks`, falling back to
 `$HOME/.cache/vscode-exts/locks`. `VSCODE_EXTS_TIMEOUT_SECONDS` changes the
 default 300-second timeout for each editor CLI invocation. A command that
