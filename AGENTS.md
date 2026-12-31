@@ -16,8 +16,8 @@ additive: it never uninstalls anything.
 - `examples/extensions.toml`: the starter manifest.
 - `docs/design.md`: ownership, aggregation, additive state, locking, and
   packaging decisions.
-- `test/vscode-exts-test`, `test/failures-test`, `test/install-test`, and
-  `test/lib/test.sh`.
+- `test/vscode-exts-test`, `test/failures-test`, `test/contracts-test` with
+  `test/contracts.py`, `test/install-test`, and `test/lib/test.sh`.
 - `support/install-checkout.sh`: the repo-owned install delegate.
 
 ## Invariants
@@ -36,7 +36,7 @@ additive: it never uninstalls anything.
 
 - Local: `test/run`. It runs the suites, compiles an explicit file list
   (`bin/vscode-exts`, `lib/vscode_exts/__init__.py`,
-  `lib/vscode_exts/reconciler.py`), validates the schema's `$schema` and
+  `lib/vscode_exts/reconciler.py`, `test/contracts.py`), validates the schema's `$schema` and
   `$id`, and runs ShellCheck over the inventory's listed programs when
   `shellcheck` is installed. A new Python module must be added to that
   compile list.
@@ -44,8 +44,8 @@ additive: it never uninstalls anything.
   (Linux distros, macOS, WSL, Termux; profiles `base,python`), plus a separate
   ShellCheck job.
 - CI's WSL leg has no Windows-side VS Code, so the WSL-to-Windows path is
-  covered only by command fixtures in `vscode-exts-test`. Any change there
-  needs a fixture case.
+  covered only by fixtures in `vscode-exts-test` and `contracts.py`. Any change
+  there needs a fixture case.
 
 ## Test isolation
 
@@ -59,6 +59,8 @@ additive: it never uninstalls anything.
 - Fake editor CLIs go in the suite's `$work/bin`, and fake extension and VS
   Code Server trees under `$work/home`, selected with `--home`. Point
   `XDG_CACHE_HOME` and `XDG_CONFIG_HOME` under the suite root too.
+- `test/lib/test.sh` sets `VSCODE_EXTS_TEST_MODE=1`: the tool then finds neither
+  the application in `/Applications` nor the Windows profile of this machine.
 - Never run against real `~/.vscode*` or `~/.vscode-server*` trees, a real
   editor CLI, or the extension gallery.
 

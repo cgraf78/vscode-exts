@@ -1,13 +1,17 @@
 # Tests
 
-`test/run` executes three independent suites, then three repository checks:
+`test/run` executes four independent suites, then three repository checks:
 
 - `vscode-exts-test` covers manifest aggregation, XDG discovery, additive
   reconciliation, validation, locking, local and remote resolution across the
   Linux and macOS CI hosts, WSL-to-Windows argument handling, timeout behavior,
   and broken-server fallback;
 - `failures-test` covers what one failing editor, folder, lock or gallery leaves
-  working, and what its warning says; and
+  working, and what its warning says;
+- `contracts-test` runs `contracts.py`: nothing is started or removed when all is
+  installed, one run at a time per extension folder, the choice of server,
+  application and Windows folders, the Windows wrapper, manifest mistakes, and
+  that the schema and the code accept the same; and
 - `install-test` covers the checkout-backed symlink and refusal to overwrite a
   user-owned command.
 

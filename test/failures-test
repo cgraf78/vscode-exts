@@ -20,7 +20,6 @@ fi
 
 work=$(_tmpdir) || exit 1
 work=$(cd "$work" && pwd -P) || exit 1
-unset WSL_DISTRO_NAME WSL_INTEROP
 
 # Start a case with its own home, editor folder and cache. The manifest names a
 # remote profile, which runs first, and a local one. Every case has a fake local

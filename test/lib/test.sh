@@ -5,6 +5,8 @@
 PASS=0
 FAIL=0
 export VSCODE_EXTS_TEST_MODE=1
+# In WSL the local editor is the one of Windows; a case that wants it says so.
+unset WSL_DISTRO_NAME WSL_INTEROP
 export PYTHONDONTWRITEBYTECODE=1
 
 _pass() {
