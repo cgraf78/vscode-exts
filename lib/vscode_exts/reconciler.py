@@ -10,10 +10,13 @@ import hashlib
 import json
 import os
 import platform
+import random
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import time
 import tomllib
 from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
@@ -31,6 +34,12 @@ SUPPORTED_EDITORS = {"vscode"}
 SUPPORTED_CHANNELS = {"stable", "insiders"}
 SUPPORTED_SCOPES = {"local", "remote"}
 DEFAULT_CLI_TIMEOUT_SECONDS = 300.0
+# A profile gives up when no install has succeeded for this long. A gallery that
+# hangs, or a network that drops connections, would otherwise cost minutes for
+# every single extension.
+NO_PROGRESS_SECONDS = 600.0
+# How long a command that timed out may take to end itself before it is killed.
+END_SECONDS = 5.0
 
 # Error output that VS Code prints beside the cause of a failure: a summary that
 # only repeats the extension ID, a usage hint, stack frames, and Node's own
@@ -887,14 +896,23 @@ def install_profile(target: Target) -> None:
         # user installed by hand, and only ask VS Code to install missing or
         # version-mismatched declared extensions.
         target.extensions_dir.mkdir(parents=True, exist_ok=True)
-        for spec in target.profile.extensions:
-            if not needs_install(spec, installed):
-                continue
+        missing = [spec for spec in target.profile.extensions if needs_install(spec, installed)]
+        # In a fixed order, extensions that fail slowly every time could use up the
+        # time of every run, and those behind them would never have their turn.
+        random.shuffle(missing)
+        last_success = time.monotonic()
+        for spec in missing:
+            if time.monotonic() - last_success > NO_PROGRESS_SECONDS:
+                warn(
+                    f"{target.profile.name}: nothing could be installed for "
+                    f"{NO_PROGRESS_SECONDS / 60:.0f} minutes; stopping, the next run goes on"
+                )
+                return
             result = _run_code(target, ["--install-extension", spec.install_arg()])
             if result is None:
                 continue
             if result.returncode == 0:
-                installed[spec.extension_id] = spec.version
+                last_success = time.monotonic()
             else:
                 warn(
                     f"{target.profile.name}: failed to install {spec.install_arg()}: "
@@ -974,16 +992,29 @@ def _run_code(target: Target, args: list[str]) -> subprocess.CompletedProcess[st
     env = os.environ.copy()
     env.update(dict(target.env))
     try:
-        return subprocess.run(
+        with subprocess.Popen(
             command,
-            check=False,
-            capture_output=True,
+            # Nobody sees a question of a captured command, so never wait for an answer.
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             encoding="utf-8",
             errors="replace",
-            timeout=_cli_timeout_seconds(),
             env=env,
             cwd=target.cwd,
-        )
+        ) as process:
+            try:
+                stdout, stderr = process.communicate(timeout=_cli_timeout_seconds())
+            except subprocess.TimeoutExpired:
+                try:
+                    _end_with_descendants(process)
+                finally:  # Also when Ctrl-C ends the wait for a process that ignores us.
+                    process.kill()
+                raise
+            except BaseException:
+                process.kill()
+                raise
+        return subprocess.CompletedProcess(command, process.returncode, stdout, stderr)
     except subprocess.TimeoutExpired:
         warn(f"{target.profile.name}: VS Code CLI timed out: {' '.join(command)}")
         return None
@@ -993,6 +1024,100 @@ def _run_code(target: Target, args: list[str]) -> subprocess.CompletedProcess[st
             f"{_command_display(target.command)}: {exc}"
         )
         return None
+
+
+def _end_with_descendants(process: subprocess.Popen[str]) -> None:
+    """End a command that timed out, together with everything it started."""
+
+    # `code` and `code-server` are shell scripts that start the real program as a
+    # child. Killing only the script would leave an install running beside the
+    # next one, outside our lock. A process group of its own would be simpler to
+    # end, but it would also keep Ctrl-C, a hangup and the cleanup of a calling
+    # tool from reaching the editor.
+    if os.name != "posix":
+        process.kill()
+        return
+    running = _descendants(process.pid)
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        process.send_signal(number)
+        for pid in running:
+            with contextlib.suppress(OSError):
+                os.kill(pid, number)
+        deadline = time.monotonic() + END_SECONDS
+        while time.monotonic() < deadline:
+            # A process seen to be gone is dropped: its number can be used again.
+            running = {pid for pid in running if _is_running(pid)}
+            if process.poll() is not None and not running:
+                return
+            time.sleep(0.05)
+
+
+def _is_running(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    # In a container whose first process collects no orphans, an ended process
+    # keeps its number for good.
+    state = _linux_process(pid)
+    return state is None or state[0] != "Z"
+
+
+def _linux_process(pid: int) -> tuple[str, int] | None:
+    """Return state and parent of a process, or None without a readable /proc."""
+
+    try:
+        text = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+        # The program's name stands before them in parentheses and can hold any character.
+        state, parent = text.rpartition(")")[2].split()[:2]
+        return state, int(parent)
+    except (OSError, ValueError):
+        return None
+
+
+def _parents() -> dict[int, int]:
+    """Return the parent of every process, or nothing when the system does not tell."""
+
+    parents: dict[int, int] = {}
+    with contextlib.suppress(OSError):
+        for name in os.listdir("/proc"):
+            if name.isdecimal() and (process := _linux_process(int(name))) is not None:
+                parents[int(name)] = process[1]
+    if parents:
+        return parents
+    # macOS has no /proc. Linux containers often have no `ps`, so it comes second.
+    try:
+        listing = subprocess.run(
+            ["ps", "-A", "-o", "pid=,ppid="],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        ).stdout
+        for line in listing.splitlines():
+            pid, parent = line.split()
+            parents[int(pid)] = int(parent)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return {}
+    return parents
+
+
+def _descendants(root: int) -> set[int]:
+    """Return the processes below one process."""
+
+    children: dict[int, list[int]] = {}
+    for pid, parent in _parents().items():
+        children.setdefault(parent, []).append(pid)
+    found: set[int] = set()
+    waiting = [root]
+    while waiting:
+        new = [pid for pid in children.get(waiting.pop(), []) if pid not in found]
+        found.update(new)
+        waiting.extend(new)
+    return found
 
 
 def _command_display(command: Sequence[str]) -> str:

@@ -177,7 +177,10 @@ For each resolved target, `vscode-exts`:
 
 Locks live under `$XDG_CACHE_HOME/vscode-exts/locks`, falling back to
 `$HOME/.cache/vscode-exts/locks`. `VSCODE_EXTS_TIMEOUT_SECONDS` changes the
-default 300-second timeout for each editor CLI invocation.
+default 300-second timeout for each editor CLI invocation. A command that
+reaches it is ended together with the processes it started. When no install of
+a profile has succeeded for 10 minutes, that profile stops with a warning; the
+next run installs what is still missing.
 
 Malformed manifests and a missing default configuration return status 2.
 Unavailable editor targets are skipped silently because profiles are portable

@@ -46,6 +46,21 @@ portable, while an offline gallery, broken candidate, timeout, or busy lock may
 recover later and therefore warns without failing the run. The tool validates
 the complete manifest aggregate before resolving or changing any target.
 
+## Stuck editor commands
+
+The `code` and `code-server` commands are shell scripts that start the real
+program as a child. After a timeout the whole process tree is therefore ended,
+found in `/proc`, or with `ps` on macOS. The command stays in our process group, so that Ctrl-C, a
+hangup and the cleanup of a calling tool reach it as well.
+
+Each install has its own timeout, which adds up to hours when a gallery hangs
+while many extensions are missing. A profile stops when nothing has been
+installed for 10 minutes; every success restarts that clock, so a slow gallery
+that works can take as long as it needs. A single install that exceeds its own
+timeout is ended, also when it would have finished later. Each profile has its own clock, so that one cannot
+keep the others from their turn. Missing extensions are installed in random order: with a fixed
+one, a few that always fail slowly could keep the rest from ever being tried.
+
 ## Concurrency and artifacts
 
 Different profile names can resolve to the same extension directory. Locks are
