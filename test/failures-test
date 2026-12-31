@@ -71,7 +71,8 @@ _run() {
   CALLS="$calls" PATH="$home/bin:$PATH" XDG_CACHE_HOME="$home/cache" \
     python3 "$ROOT/bin/vscode-exts" --home "$home" --manifest "$home/extensions.toml" \
     >"$home/out" 2>"$home/err" || rc=$?
-  warnings=$(cat "$home/err")
+  # The order of the installs is random, so that of the warnings is not checked.
+  warnings=$(sort "$home/err")
 }
 
 _count() {
@@ -147,7 +148,8 @@ _editor "$home/bin/code" local <<'SH'
 case "$*" in
   *"--install-extension example.one")
     printf 'Installing extensions...\n'
-    printf '%s\n' "Error while installing extension example.one: getaddrinfo ENOTFOUND gallery" \
+    printf '%s\n' "A notice about something else" \
+      "Error while installing extension example.one: getaddrinfo ENOTFOUND gallery" \
       "    at ClientRequest.<anonymous> (node:events:519:28)" \
       "Failed Installing Extensions: example.one" \
       "(node:4242) [DEP0169] DeprecationWarning: url.parse() is deprecated" \
@@ -193,7 +195,7 @@ SH
 _run
 _assert_eq "warnings: output of the editor cannot control the terminal" \
   "warning: b-local: failed to install example.one: red  text  and  cmore" \
-  "$(head -n 1 "$home/err")"
+  "$(head -n 1 <<<"$warnings")"
 
 printf '[bundle.common]\nextensions = ["example.\204"]\n' >"$home/extensions.toml"
 _run

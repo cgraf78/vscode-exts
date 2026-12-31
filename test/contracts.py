@@ -6,6 +6,7 @@ import contextlib
 import io
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -24,6 +25,7 @@ for name in ("XDG_CONFIG_HOME", "VSCODE_EXTS_TIMEOUT_SECONDS", "VSCODE_EXTS_WIND
 
 # A fake editor, steered by files in its folder. `list` and `list-status` answer a
 # listing. `wait` names an extension whose install waits until `go` exists.
+# `install` is a script that every install runs first.
 EDITOR = r"""#!/usr/bin/env bash
 state='%s'
 printf '%%s\n' "$*" >>"$state/calls"
@@ -34,6 +36,9 @@ case "$*" in
     ;;
   *--install-extension*)
     extension=${*: -1}
+    if [ -e "$state/install" ]; then
+      . "$state/install"
+    fi
     if [ -e "$state/wait" ] && [ "$extension" = "$(cat "$state/wait")" ]; then
       : >"$state/started"
       for _ in {1..600}; do
@@ -155,13 +160,175 @@ class Installs(unittest.TestCase):
             (home.path / "go").touch()
             _, warnings = first.communicate(timeout=60)
         self.assertEqual((first.returncode, warnings), (0, ""))
-        self.assertEqual(home.lines("installed"), ["pub.wait", "pub.next"])
+        self.assertEqual(sorted(home.lines("installed")), ["pub.next", "pub.wait"])
 
     def test_the_time_limit_falls_back_to_the_default(self) -> None:
         for value, expected in ((None, 300), ("0", 300), ("-1", 300), ("5m", 300), ("7", 7)):
             setting = {} if value is None else {"VSCODE_EXTS_TIMEOUT_SECONDS": value}
             with self.subTest(value), mock.patch.dict(os.environ, setting):
                 self.assertEqual(reconciler._cli_timeout_seconds(), expected)
+
+
+class StuckCommands(unittest.TestCase):
+    """The editor's command is a script; its child does the work, as in VS Code."""
+
+    def reconcile(self, home: Home, **settings: float) -> str:
+        """Run in this process with other limits; return the warnings."""
+
+        limits = [mock.patch.object(reconciler, name, value) for name, value in settings.items()]
+        environment = {
+            "PATH": f"{home.path / 'bin'}{os.pathsep}{os.environ['PATH']}",
+            "XDG_CACHE_HOME": str(WORK / "cache"),
+        }
+        with contextlib.ExitStack() as stack, contextlib.redirect_stderr(io.StringIO()) as warnings:
+            stack.enter_context(mock.patch.dict(os.environ, environment))
+            for limit in limits:
+                stack.enter_context(limit)
+            self.assertEqual(reconciler.run([home.manifest], home.path), 0)
+        return warnings.getvalue()
+
+    def children(self, home: Home) -> list[int]:
+        pids = [int(line) for line in home.lines("children")]
+        return [pid for pid in pids if reconciler._is_running(pid)]
+
+    def test_a_timed_out_install_ends_whole_and_the_others_go_on(self) -> None:
+        for name, reaction in (("obeys", ""), ("ignores-term", 'trap "" TERM;')):
+            with self.subTest(name):
+                home = Home(f"stuck-{name}", "pub.stuck", "pub.next")
+                # The child has a child of its own, like an extension host.
+                (home.path / "install").write_text(
+                    f"""if [ "$extension" = pub.stuck ]; then
+  bash -c '{reaction} sleep 300 & echo $$ $! | tr " " "\\n" >>"$0"; wait; wait' \
+    "$state/children"
+  exit 0
+fi
+"""
+                )
+                warnings = self.reconcile(home, DEFAULT_CLI_TIMEOUT_SECONDS=3, END_SECONDS=0.5)
+                self.assertIn("timed out", warnings)
+                self.assertEqual(home.lines("installed"), ["pub.next"])
+                self.assertEqual(len(home.lines("children")), 2)
+                deadline = time.monotonic() + 10
+                while self.children(home) and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertEqual(self.children(home), [])
+
+    def test_one_slow_install_does_not_use_up_the_patience(self) -> None:
+        self.assertGreater(
+            reconciler.NO_PROGRESS_SECONDS, reconciler.DEFAULT_CLI_TIMEOUT_SECONDS * 1.5
+        )
+
+    def test_a_run_without_progress_stops(self) -> None:
+        home = Home("no-progress", *(f"pub.n{number}" for number in range(9)))
+        (home.path / "install").write_text("sleep 0.3; exit 1\n")
+        with home.manifest.open("a", encoding="utf-8") as handle:
+            handle.write(manifest("pub.n1").split("\n", 2)[2].replace(".one]", ".two]"))
+        warnings = self.reconcile(home, NO_PROGRESS_SECONDS=0.5)
+        installs = [line for line in home.lines("calls") if "--install-extension" in line]
+        self.assertLessEqual(len(installs), 4)
+        # The other profile, for the same editor here, still gets its own chance.
+        self.assertEqual(warnings.count("one: nothing could be installed"), 1)
+        self.assertIn("two: failed to install", warnings)
+
+    def test_working_installs_are_never_cut_off(self) -> None:
+        extensions = [f"pub.n{number}" for number in range(6)]
+        home = Home("slow", *extensions)
+        (home.path / "install").write_text("sleep 0.5\n")
+        self.assertEqual(self.reconcile(home, NO_PROGRESS_SECONDS=2.5), "")
+        self.assertEqual(sorted(home.lines("installed")), extensions)
+
+    def test_the_order_of_the_installs_is_random(self) -> None:
+        home = Home("order", "pub.a", "pub.b", "pub.c")
+        with mock.patch.object(reconciler.random, "shuffle", lambda items: items.reverse()):
+            self.assertEqual(self.reconcile(home), "")
+        self.assertEqual(home.lines("installed"), ["pub.c", "pub.b", "pub.a"])
+
+    def test_the_command_stays_in_our_process_group(self) -> None:
+        # Ctrl-C, a hangup and the cleanup of a caller go to the whole group.
+        home = Home("group", "pub.one")
+        (home.path / "install").write_text(
+            """python3 -c 'import os; print(os.getpgrp(), os.getsid(0))' >"$state/group"\n"""
+        )
+        self.assertEqual(self.reconcile(home), "")
+        self.assertEqual(home.lines("group"), [f"{os.getpgrp()} {os.getsid(0)}"])
+
+    def test_an_interrupt_ends_the_command(self) -> None:
+        for name, place, target in (
+            ("while-it-works", "communicate", subprocess.Popen),
+            ("after-a-timeout", "_end_with_descendants", reconciler),
+        ):
+            with self.subTest(name):
+                home = Home(f"interrupt-{name}", "pub.one")
+                home.editor(
+                    home.path / "bin" / "code",
+                    f'#!/usr/bin/env bash\necho $$ >"{home.path}/children"\nexec sleep 300\n',
+                )
+                started = time.monotonic()
+
+                def interrupt(
+                    *_: object, home: Home = home, end: float = started + 60, **__: object
+                ) -> None:
+                    while not home.lines("children") and time.monotonic() < end:
+                        time.sleep(0.02)
+                    raise KeyboardInterrupt
+
+                with (
+                    mock.patch.object(target, place, interrupt),
+                    self.assertRaises(KeyboardInterrupt),
+                ):
+                    self.reconcile(home, DEFAULT_CLI_TIMEOUT_SECONDS=1)
+                self.assertLess(time.monotonic() - started, 100)
+                self.assertEqual(self.children(home), [])
+
+    def test_a_question_gets_no_answer_and_no_wait(self) -> None:
+        home = Home("question", "pub.one")
+        (home.path / "install").write_text('read -r _ && exit 0\necho "no answer" >&2; exit 1\n')
+        read_end, write_end = os.pipe()
+        saved = os.dup(0)
+        try:
+            os.dup2(read_end, 0)
+            warnings = self.reconcile(home, DEFAULT_CLI_TIMEOUT_SECONDS=20)
+        finally:
+            os.dup2(saved, 0)
+            for descriptor in (saved, read_end, write_end):
+                os.close(descriptor)
+        self.assertIn("no answer", warnings)
+
+    def test_descendants_are_found_with_and_without_proc(self) -> None:
+        command = "sleep 300 & echo $!; wait"
+        with subprocess.Popen(
+            ["bash", "-c", command],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ) as shell:
+            assert shell.stdout is not None
+            child = int(shell.stdout.readline())
+            try:
+                self.assertEqual(reconciler._descendants(shell.pid), {child})
+                listing = f"    1     0\n{shell.pid:5}     1\n{child:5} {shell.pid:5}\n"
+                answer = subprocess.CompletedProcess([], 0, listing, "")
+                with (
+                    mock.patch.object(reconciler.os, "listdir", side_effect=FileNotFoundError),
+                    mock.patch.object(reconciler.subprocess, "run", return_value=answer) as run,
+                ):
+                    self.assertEqual(reconciler._descendants(shell.pid), {child})
+                    run.side_effect = FileNotFoundError
+                    self.assertEqual(reconciler._descendants(shell.pid), set())
+            finally:
+                os.kill(child, signal.SIGKILL)
+
+    def test_an_ended_process_that_nobody_collects_is_not_running(self) -> None:
+        with subprocess.Popen(["true"]) as process:
+            deadline = time.monotonic() + 10
+            # On macOS nothing tells it apart, and orphans are always collected there.
+            if not Path("/proc/self/stat").exists():
+                self.skipTest("no /proc")
+            while reconciler._is_running(process.pid) and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertFalse(reconciler._is_running(process.pid))
+            os.kill(process.pid, 0)
+        self.assertTrue(reconciler._is_running(os.getpid()))
 
 
 class Targets(unittest.TestCase):
