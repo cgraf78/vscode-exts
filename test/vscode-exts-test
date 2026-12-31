@@ -498,9 +498,11 @@ assert remote_state["example.two"] is None
 assert remote_state["unmanaged.remote"] == "1.0.0"
 
 remote_installs = [
-    entry
+    # Without the folder for its logs, which has a new name each time.
+    {**entry, "argv": entry["argv"][:2] + entry["argv"][4:]}
     for entry in log
     if entry["argv"][:2] == ["--extensions-dir", str(Path(sys.argv[2]).parent)]
+    and entry["argv"][2] == "--logsPath"
     and "--install-extension" in entry["argv"]
 ]
 assert any(entry["command"] == remote_command for entry in log)

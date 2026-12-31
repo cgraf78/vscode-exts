@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import tomllib
 from collections.abc import Iterator, Mapping, Sequence
@@ -1003,6 +1004,22 @@ def _extension_lock_path(extensions_dir: Path, env: Mapping[str, str] = os.envir
 
 
 def _run_code(target: Target, args: list[str]) -> subprocess.CompletedProcess[str] | None:
+    """Run the editor's command and return its result, or None after a warning."""
+
+    if target.profile.scope != "remote":
+        return _run_command(target, args)
+    # A server command makes a new folder in the server's `data/logs`. Only a server
+    # that starts for a window removes old ones, all but the ten newest. Ours would
+    # pile up until then and push out the logs of real sessions, so they go to a
+    # folder that ends with the command.
+    with contextlib.ExitStack() as stack:
+        with contextlib.suppress(OSError):
+            logs = tempfile.TemporaryDirectory(prefix="vscode-exts-", ignore_cleanup_errors=True)
+            args = ["--logsPath", stack.enter_context(logs), *args]
+        return _run_command(target, args)
+
+
+def _run_command(target: Target, args: list[str]) -> subprocess.CompletedProcess[str] | None:
     target.extensions_dir.mkdir(parents=True, exist_ok=True)
     command = [
         *target.command,

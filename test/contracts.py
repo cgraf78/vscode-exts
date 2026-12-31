@@ -180,9 +180,39 @@ class Installs(unittest.TestCase):
         (home.path / "list").write_text("other.mine@1.0.0\n")
         self.assertEqual(home.run(), (0, ""))
         self.assertEqual(
-            [line.split()[2] for line in home.lines("calls")[1:]],
+            [line.split()[4] for line in home.lines("calls")[1:]],
             ["--list-extensions", "--list-extensions", "--install-extension"],
         )
+
+    def test_a_server_command_leaves_no_logs(self) -> None:
+        home = Home("logs", "pub.one", scope="remote")
+        server = home.path / ".vscode-server" / "cli" / "servers" / "Stable-one" / "server"
+        # Like the real one: logs go into a new folder of its own unless told otherwise.
+        text = EDITOR % home.path + (
+            'logs="$HOME/.vscode-server/data/logs/$$"\n'
+            'while [ "$#" -gt 0 ]; do [ "$1" != --logsPath ] || logs=$2; shift; done\n'
+            'mkdir -p "$logs"\n: >"$logs/remoteCLI.log"\nprintf "%s\\n" "$logs" >>"$HOME/logs"\n'
+        )
+        home.editor(server / "bin" / "code-server", text)
+        (server / "product.json").write_text('{"version":"1.100.0"}')
+        self.assertEqual(home.run(), (0, ""))
+        self.assertEqual(home.lines("installed"), ["pub.one"])
+        folders = home.lines("logs")
+        self.assertEqual(len(folders), 3)  # Two listings and one install.
+        self.assertEqual([folder for folder in folders if Path(folder).exists()], [])
+        self.assertFalse((home.path / ".vscode-server" / "data").exists())
+
+    def test_a_server_is_used_without_a_folder_for_its_logs(self) -> None:
+        target = reconciler.Target(profile(scope="remote"), ("true",), WORK / "no-logs")
+        with mock.patch.object(reconciler.tempfile, "mkdtemp", side_effect=OSError):
+            result = reconciler._run_code(target, ["--version"])
+        assert result is not None
+        self.assertNotIn("--logsPath", result.args)
+
+    def test_a_local_editor_keeps_its_logs(self) -> None:
+        home = Home("local-logs", "pub.one")
+        self.assertEqual(home.run(), (0, ""))
+        self.assertNotIn("--logsPath", " ".join(home.lines("calls")))
 
     def test_a_crash_of_node_shows_its_error(self) -> None:
         output = (
@@ -263,6 +293,21 @@ fi
                 while self.children(home) and time.monotonic() < deadline:
                     time.sleep(0.05)
                 self.assertEqual(self.children(home), [])
+
+    def test_a_timed_out_server_command_leaves_no_logs(self) -> None:
+        home = Home("stuck-server", "pub.one", scope="remote")
+        server = home.path / ".vscode-server" / "cli" / "servers" / "Stable-one" / "server"
+        # The third and fourth argument name the folder for the logs.
+        text = (
+            '#!/usr/bin/env bash\n: >"$4/log"\nprintf "%s\\n" "$3" "$4" >"$HOME/logs"\nsleep 300\n'
+        )
+        home.editor(server / "bin" / "code-server", text)
+        (server / "product.json").write_text('{"version":"1.100.0"}')
+        with mock.patch.dict(os.environ, {"HOME": str(home.path)}):
+            warnings = self.reconcile(home, DEFAULT_CLI_TIMEOUT_SECONDS=1, END_SECONDS=0.5)
+        self.assertIn("timed out", warnings)
+        option, folder = home.lines("logs")
+        self.assertEqual((option, Path(folder).exists()), ("--logsPath", False))
 
     def test_one_slow_install_does_not_use_up_the_patience(self) -> None:
         self.assertGreater(
