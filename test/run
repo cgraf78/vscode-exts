@@ -7,13 +7,14 @@ TEST_DIR=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$TEST_DIR/.." && pwd)
 status=0
 
-for suite in vscode-exts-test failures-test install-test; do
+for suite in vscode-exts-test failures-test contracts-test install-test; do
   bash "$TEST_DIR/$suite" || status=$?
 done
 python3 - \
   "$ROOT/bin/vscode-exts" \
   "$ROOT/lib/vscode_exts/__init__.py" \
-  "$ROOT/lib/vscode_exts/reconciler.py" <<'PY' || status=$?
+  "$ROOT/lib/vscode_exts/reconciler.py" \
+  "$ROOT/test/contracts.py" <<'PY' || status=$?
 import sys
 from pathlib import Path
 

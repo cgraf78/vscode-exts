@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# contracts-test — what the tool promises beyond a normal run; the cases are in contracts.py.
+
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
+set -uo pipefail
+export NO_COLOR=1
+
+TEST_DIR=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+
+# shellcheck source=test/lib/test.sh
+. "$TEST_DIR/lib/test.sh"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "SKIP: contracts-test (python3 unavailable)"
+  exit 0
+fi
+
+work=$(_tmpdir) || exit 1
+work=$(cd "$work" && pwd -P) || exit 1
+python3 "$TEST_DIR/contracts.py" "$work"

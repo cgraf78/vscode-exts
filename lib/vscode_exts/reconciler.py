@@ -372,7 +372,12 @@ def _resolve_local_target(profile: Profile, home: Path) -> Target | None:
         # the standalone server-side code-server resolver below.
         command_path = None
 
-    if command_path is None and platform.system() == "Darwin":
+    if (
+        command_path is None
+        and platform.system() == "Darwin"
+        # A test must not reach the application of the machine that runs it.
+        and os.environ.get("VSCODE_EXTS_TEST_MODE") != "1"
+    ):
         # GUI VS Code installs on macOS do not always put `code` on PATH,
         # especially for cron or non-login shells. The app bundle carries the
         # same CLI shim, so use it as a conservative local-only fallback.

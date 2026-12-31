@@ -1,0 +1,366 @@
+"""Cases for contracts-test, which starts this file with an empty folder of its own."""
+
+from __future__ import annotations
+
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent.parent
+WORK = Path(sys.argv[1])
+sys.path.insert(0, str(ROOT / "lib"))
+
+from vscode_exts import reconciler  # noqa: E402
+
+for name in ("XDG_CONFIG_HOME", "VSCODE_EXTS_TIMEOUT_SECONDS", "VSCODE_EXTS_WINDOWS_HOME"):
+    os.environ.pop(name, None)
+
+# A fake editor, steered by files in its folder. `list` and `list-status` answer a
+# listing. `wait` names an extension whose install waits until `go` exists.
+EDITOR = r"""#!/usr/bin/env bash
+state='%s'
+printf '%%s\n' "$*" >>"$state/calls"
+case "$*" in
+  *--list-extensions*)
+    [ ! -e "$state/list" ] || cat "$state/list"
+    [ ! -e "$state/list-status" ] || exit "$(cat "$state/list-status")"
+    ;;
+  *--install-extension*)
+    extension=${*: -1}
+    if [ -e "$state/wait" ] && [ "$extension" = "$(cat "$state/wait")" ]; then
+      : >"$state/started"
+      for _ in {1..600}; do
+        [ -e "$state/go" ] && break
+        sleep 0.05
+      done
+    fi
+    printf '%%s\n' "$extension" >>"$state/installed"
+    ;;
+esac
+"""
+
+
+def manifest(*extensions: str, scope: str = "local", channel: str = "stable") -> str:
+    """Return a manifest with one profile for the given extensions."""
+
+    return (
+        f"[bundle.common]\nextensions = {json.dumps(extensions)}\n"
+        f'[profile.one]\neditor = "vscode"\nchannel = "{channel}"\nscope = "{scope}"\n'
+        'include = ["common"]\n'
+    )
+
+
+def profile(channel: str = "stable", scope: str = "local") -> reconciler.Profile:
+    return reconciler.Profile("one", "vscode", channel, scope, ())
+
+
+class Home:
+    """A home folder with a fake local editor and a manifest."""
+
+    def __init__(self, name: str, *extensions: str) -> None:
+        self.path = WORK / name
+        self.path.mkdir()
+        self.editor(self.path / "bin" / "code")
+        self.manifest = self.path / "extensions.toml"
+        self.manifest.write_text(manifest(*extensions), encoding="utf-8")
+
+    def editor(self, path: Path, text: str | None = None) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(EDITOR % self.path if text is None else text, encoding="utf-8")
+        path.chmod(0o755)
+        return path
+
+    def start(self, manifest_path: Path | None = None) -> subprocess.Popen[str]:
+        """Start the tool; the cache, and so the locks, are shared by all homes."""
+
+        return subprocess.Popen(
+            [
+                sys.executable,
+                str(ROOT / "bin" / "vscode-exts"),
+                "--home",
+                str(self.path),
+                "--manifest",
+                str(manifest_path or self.manifest),
+            ],
+            env={
+                **os.environ,
+                "HOME": str(self.path),
+                "PATH": f"{self.path / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                "XDG_CACHE_HOME": str(WORK / "cache"),
+            },
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            encoding="utf-8",
+        )
+
+    def run(self, manifest_path: Path | None = None) -> tuple[int, str]:
+        """Run the tool to its end and return its status and warnings."""
+
+        with self.start(manifest_path) as process:
+            try:
+                _, warnings = process.communicate(timeout=60)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                raise
+        return process.returncode, warnings
+
+    def lines(self, name: str) -> list[str]:
+        path = self.path / name
+        return path.read_text(encoding="utf-8").splitlines() if path.exists() else []
+
+
+class Installs(unittest.TestCase):
+    def test_nothing_happens_when_everything_is_installed(self) -> None:
+        # VS Code prints names in the publisher's own spelling.
+        home = Home("satisfied", "Pub.One", "pub.two@2.0.0")
+        (home.path / "list").write_text("Pub.One@1.0.0\npub.two@2.0.0\nother.mine@3.0.0\n")
+        self.assertEqual(home.run(), (0, ""))
+        options = {line.split(" ", 2)[2] for line in home.lines("calls")}
+        self.assertEqual(options, {"--list-extensions --show-versions"})
+
+    def test_a_listing_that_fails_midway_installs_nothing(self) -> None:
+        home = Home("partial", "pub.one")
+        (home.path / "list").write_text("other.mine@3.0.0\n")
+        (home.path / "list-status").write_text("1")
+        status, warnings = home.run()
+        self.assertEqual((status, home.lines("installed")), (0, []))
+        self.assertIn("failed to list extensions", warnings)
+
+    def test_only_one_run_at_a_time_uses_an_extension_folder(self) -> None:
+        home = Home("busy", "pub.wait", "pub.next")
+        other = Home("free", "pub.other")
+        (home.path / "wait").write_text("pub.wait")
+        first = home.start()
+        try:
+            deadline = time.monotonic() + 60
+            while not (home.path / "started").exists():
+                self.assertLess(time.monotonic(), deadline, "the first run started no install")
+                time.sleep(0.02)
+            calls = home.lines("calls")
+            status, warnings = home.run()
+            self.assertEqual(status, 0)
+            self.assertIn("locked", warnings)
+            self.assertNotIn("--install-extension", "".join(home.lines("calls")[len(calls) :]))
+            self.assertEqual(other.run(), (0, ""))
+            self.assertEqual(other.lines("installed"), ["pub.other"])
+        finally:
+            (home.path / "go").touch()
+            _, warnings = first.communicate(timeout=60)
+        self.assertEqual((first.returncode, warnings), (0, ""))
+        self.assertEqual(home.lines("installed"), ["pub.wait", "pub.next"])
+
+    def test_the_time_limit_falls_back_to_the_default(self) -> None:
+        for value, expected in ((None, 300), ("0", 300), ("-1", 300), ("5m", 300), ("7", 7)):
+            setting = {} if value is None else {"VSCODE_EXTS_TIMEOUT_SECONDS": value}
+            with self.subTest(value), mock.patch.dict(os.environ, setting):
+                self.assertEqual(reconciler._cli_timeout_seconds(), expected)
+
+
+class Targets(unittest.TestCase):
+    def test_the_newest_working_server_of_the_channel_is_used(self) -> None:
+        home = Home("servers")
+        servers = home.path / ".vscode-server" / "cli" / "servers"
+        for name, product in (
+            ("Stable-older", '{"version":"1.99.0"}'),
+            ("Stable-working", '{"version":"1.100.0"}'),
+            ("Stable-broken", '{"version":"1.101.0"}'),
+            ("Stable-cut-off", '{"vers'),
+            ("Insiders-newest", '{"version":"1.200.0"}'),
+        ):
+            home.editor(servers / name / "server" / "bin" / "code-server")
+            (servers / name / "server" / "product.json").write_text(product)
+        broken = servers / "Stable-broken" / "server" / "bin" / "code-server"
+        home.editor(broken, "#!/usr/bin/env bash\nexit 3\n")
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            target = reconciler.resolve_target(profile(scope="remote"), home.path)
+        working = servers / "Stable-working" / "server" / "bin" / "code-server"
+        self.assertEqual(target and target.command, (str(working),))
+        self.assertIn(str(broken), warnings.getvalue())
+
+    def test_a_link_to_the_remote_window_command_is_no_local_editor(self) -> None:
+        home = Home("shim")
+        command = home.path / "bin" / "code"
+        command.unlink()
+        command.symlink_to(home.editor(home.path / ".vscode-server/bin/c/bin/remote-cli/code"))
+        with (
+            mock.patch.object(reconciler.shutil, "which", return_value=str(command)),
+            mock.patch.object(reconciler.platform, "system", return_value="Linux"),
+        ):
+            self.assertIsNone(reconciler.resolve_target(profile(), home.path))
+
+    def test_the_mac_application_is_found_without_a_command(self) -> None:
+        for channel, name, command in (
+            ("stable", "Visual Studio Code.app", "code"),
+            ("insiders", "Visual Studio Code - Insiders.app", "code-insiders"),
+        ):
+            path = f"/Applications/{name}/Contents/Resources/app/bin/{command}"
+            with (
+                self.subTest(channel),
+                mock.patch.dict(os.environ, {"VSCODE_EXTS_TEST_MODE": "0"}),
+                mock.patch.object(reconciler.platform, "system", return_value="Darwin"),
+                mock.patch.object(reconciler.shutil, "which", return_value=None),
+                mock.patch.object(Path, "is_file", lambda self, path=path: str(self) == path),
+                mock.patch.object(reconciler.os, "access", return_value=True),
+            ):
+                target = reconciler.resolve_target(profile(channel), WORK)
+                self.assertEqual(target and target.command, (path,))
+                # Suites set the test mode, and never start the application of this Mac.
+                os.environ["VSCODE_EXTS_TEST_MODE"] = "1"
+                self.assertIsNone(reconciler.resolve_target(profile(channel), WORK))
+
+
+class Windows(unittest.TestCase):
+    """Windows from WSL, as far as it shows without Windows."""
+
+    def test_installs_for_all_users_and_insiders_are_found(self) -> None:
+        user = "/mnt/c/Users/u"
+        for channel, root, program, folder in (
+            ("stable", "/mnt/c/Program Files/Microsoft VS Code", "Code.exe", ".vscode"),
+            (
+                "insiders",
+                f"{user}/AppData/Local/Programs/Microsoft VS Code Insiders",
+                "Code - Insiders.exe",
+                ".vscode-insiders",
+            ),
+        ):
+            files = {f"{root}/{program}", f"{root}/resources/app/out/cli.js"}
+            environment = {"WSL_DISTRO_NAME": "test", "VSCODE_EXTS_WINDOWS_HOME": user}
+            with (
+                self.subTest(channel),
+                mock.patch.dict(os.environ, environment),
+                mock.patch.object(Path, "is_file", lambda self, files=files: str(self) in files),
+                mock.patch.object(reconciler, "_windows_cmd_exe", return_value=Path("/cmd")),
+                mock.patch.object(
+                    reconciler, "_write_windows_cli_wrapper", return_value="wrapper"
+                ) as wrapper,
+                mock.patch.object(
+                    reconciler,
+                    "_run_code",
+                    return_value=subprocess.CompletedProcess([], 0, "a.b@1\n", ""),
+                ),
+            ):
+                target = reconciler.resolve_target(profile(channel), WORK)
+            assert target is not None
+            self.assertEqual(str(wrapper.call_args.args[2]), f"{root}/{program}")
+            self.assertEqual(target.extensions_dir_arg, f"C:\\Users\\u\\{folder}\\extensions")
+
+    def test_a_damaged_profile_name_is_not_used(self) -> None:
+        # The answer of cmd.exe for a name with a letter outside its code page.
+        answer = subprocess.CompletedProcess([], 0, "USERPROFILE=C:\\Users\\J\ufffdrg\r\n", "")
+        for name, expected in (("J\ufffdrg", None), ("user", WORK / "user")):
+            (WORK / "user").mkdir(exist_ok=True)
+            with (
+                self.subTest(name),
+                mock.patch.object(reconciler, "_windows_cmd_exe", return_value=Path("/cmd")),
+                mock.patch.object(reconciler, "_windows_cmd_cwd", return_value=None),
+                mock.patch.object(reconciler, "_wslpath", return_value=WORK / name),
+                mock.patch.object(reconciler.subprocess, "run", return_value=answer),
+            ):
+                self.assertEqual(reconciler._windows_env_path("USERPROFILE"), expected)
+
+    def test_the_newest_version_folder_is_used(self) -> None:
+        root = WORK / "version-folders"
+        for name, changed in (("aaa", 2000), ("bbb", 1000)):
+            script = root / name / "resources" / "app" / "out" / "cli.js"
+            script.parent.mkdir(parents=True)
+            script.touch()
+            os.utime(script, (changed, changed))
+        self.assertEqual(
+            reconciler._windows_vscode_cli(root), root / "aaa/resources/app/out/cli.js"
+        )
+
+    def test_the_wrapper_passes_all_arguments_to_node(self) -> None:
+        home = WORK / "windows-home"
+        home.mkdir()
+        program, script = Path("/mnt/c/app/Code.exe"), Path("/mnt/c/app/cli.js")
+        self.assertIsNotNone(
+            reconciler._write_windows_cli_wrapper(profile(), home, program, script)
+        )
+        self.assertEqual(
+            (home / ".vscode" / "vscode-exts-code-cli.cmd").read_bytes().split(b"\r\n"),
+            [
+                b"@echo off",
+                b'set "ELECTRON_RUN_AS_NODE=1"',
+                b'"C:\\app\\Code.exe" "C:\\app\\cli.js" %*',
+                b"",
+            ],
+        )
+
+    def test_a_wrapper_that_cannot_be_written_is_a_warning(self) -> None:
+        home = WORK / "windows-home-blocked"
+        home.mkdir()
+        (home / ".vscode").touch()
+        with contextlib.redirect_stderr(io.StringIO()) as warnings:
+            written = reconciler._write_windows_cli_wrapper(
+                profile(), home, Path("/mnt/c/a"), Path("/mnt/c/b")
+            )
+        self.assertIsNone(written)
+        self.assertIn("wrapper", warnings.getvalue())
+
+
+class Manifests(unittest.TestCase):
+    def test_mistakes_are_errors_and_not_silent_skips(self) -> None:
+        home = Home("mistakes")
+        good = manifest("pub.one")
+        for text, message in (
+            (good.replace('["common"]', '["common", "typo"]'), "unknown bundle: typo"),
+            (good + "[profiles.two]\n", "unknown key: profiles"),
+            (good.replace('"stable"', '"beta"'), "channel is unsupported: beta"),
+            (manifest("pub.one@1 & echo"), "invalid extension spec"),
+        ):
+            with self.subTest(message):
+                home.manifest.write_text(text, encoding="utf-8")
+                status, warnings = home.run()
+                self.assertEqual(status, 2)
+                self.assertIn(message, warnings)
+        status, warnings = home.run(home.path / "missing.toml")
+        self.assertEqual(status, 2)
+        self.assertIn("warning: ", warnings)
+        self.assertIn("missing.toml", warnings)
+        self.assertEqual(home.lines("calls"), [])
+
+    def test_a_pin_stays_when_a_later_entry_has_none(self) -> None:
+        path = WORK / "pin.toml"
+        path.write_text(manifest("pub.one@2.0.0", "pub.one"), encoding="utf-8")
+        (loaded,) = reconciler.load_manifests([path])
+        self.assertEqual([item.raw for item in loaded.extensions], ["pub.one@2.0.0"])
+
+    def test_only_toml_files_are_fragments(self) -> None:
+        folder = WORK / "config" / "vscode-exts" / "extensions.d"
+        folder.mkdir(parents=True)
+        for name in ("10-one.toml", "10-one.toml~", "README.md"):
+            (folder / name).touch()
+        self.assertEqual(
+            reconciler.default_manifests({"XDG_CONFIG_HOME": str(WORK / "config")}),
+            [folder / "10-one.toml"],
+        )
+
+    def test_the_schema_accepts_what_the_code_accepts(self) -> None:
+        path = ROOT / "share" / "vscode-exts" / "schemas" / "extensions.schema.json"
+        schema = json.loads(path.read_text(encoding="utf-8"))
+        bundle, target = schema["$defs"]["bundle"], schema["$defs"]["profile"]
+        self.assertEqual(
+            [set(target["properties"][name]["enum"]) for name in ("editor", "channel", "scope")],
+            [
+                reconciler.SUPPORTED_EDITORS,
+                reconciler.SUPPORTED_CHANNELS,
+                reconciler.SUPPORTED_SCOPES,
+            ],
+        )
+        self.assertEqual(
+            schema["$defs"]["extensionSpec"]["pattern"], reconciler.EXTENSION_RE.pattern
+        )
+        for part in (schema, bundle, target):
+            self.assertIs(part["additionalProperties"], False)
+
+
+if __name__ == "__main__":
+    unittest.main(argv=sys.argv[:1])
