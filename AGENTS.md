@@ -16,7 +16,8 @@ additive: it never uninstalls anything.
 - `examples/extensions.toml`: the starter manifest.
 - `docs/design.md`: ownership, aggregation, additive state, locking, and
   packaging decisions.
-- `test/vscode-exts-test`, `test/install-test`, and `test/lib/test.sh`.
+- `test/vscode-exts-test`, `test/failures-test`, `test/install-test`, and
+  `test/lib/test.sh`.
 - `support/install-checkout.sh`: the repo-owned install delegate.
 
 ## Invariants
@@ -33,7 +34,7 @@ additive: it never uninstalls anything.
 
 ## Testing
 
-- Local: `test/run`. It runs both suites, compiles an explicit file list
+- Local: `test/run`. It runs the suites, compiles an explicit file list
   (`bin/vscode-exts`, `lib/vscode_exts/__init__.py`,
   `lib/vscode_exts/reconciler.py`), validates the schema's `$schema` and
   `$id`, and runs ShellCheck over the inventory's listed programs when

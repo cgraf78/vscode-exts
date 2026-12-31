@@ -2,6 +2,7 @@
 program	install.sh
 program	scripts/checkout-installer.conf
 program	support/install-checkout.sh
+program	test/failures-test
 program	test/install-test
 program	test/lib/clean-env.sh
 program	test/lib/test.sh

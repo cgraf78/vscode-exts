@@ -1,11 +1,13 @@
 # Tests
 
-`test/run` executes two independent suites, then three repository checks:
+`test/run` executes three independent suites, then three repository checks:
 
 - `vscode-exts-test` covers manifest aggregation, XDG discovery, additive
   reconciliation, validation, locking, local and remote resolution across the
   Linux and macOS CI hosts, WSL-to-Windows argument handling, timeout behavior,
-  and broken-server fallback; and
+  and broken-server fallback;
+- `failures-test` covers what one failing editor, folder, lock or gallery leaves
+  working, and what its warning says; and
 - `install-test` covers the checkout-backed symlink and refusal to overwrite a
   user-owned command.
 
