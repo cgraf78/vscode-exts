@@ -1,0 +1,204 @@
+#!/usr/bin/env bash
+# failures-test — what one failing editor, folder or gallery leaves working.
+
+# shellcheck source=lib/clean-env.sh
+. "$(dirname "$0")/lib/clean-env.sh" || exit 1
+
+set -uo pipefail
+export NO_COLOR=1
+
+TEST_DIR=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ROOT=$(cd "$TEST_DIR/.." && pwd)
+
+# shellcheck source=test/lib/test.sh
+. "$TEST_DIR/lib/test.sh"
+
+if ! command -v python3 >/dev/null 2>&1; then
+  echo "SKIP: failures-test (python3 unavailable)"
+  exit 0
+fi
+
+work=$(_tmpdir) || exit 1
+work=$(cd "$work" && pwd -P) || exit 1
+unset WSL_DISTRO_NAME WSL_INTEROP
+
+# Start a case with its own home, editor folder and cache. The manifest names a
+# remote profile, which runs first, and a local one. Every case has a fake local
+# editor, so that the tool never finds a real one of this machine.
+_case() {
+  home="$work/$1"
+  servers="$home/.vscode-server/cli/servers"
+  calls="$home/calls"
+  mkdir -p "$home/bin" "$servers"
+  : >"$calls"
+  cat >"$home/extensions.toml" <<'TOML'
+[bundle.common]
+extensions = ["example.one", "example.two"]
+
+[profile.a-remote]
+editor = "vscode"
+channel = "stable"
+scope = "remote"
+include = ["common"]
+
+[profile.b-local]
+editor = "vscode"
+channel = "stable"
+scope = "local"
+include = ["common"]
+TOML
+  _editor "$home/bin/code" local </dev/null
+}
+
+# Write a fake editor command; the body on stdin decides what a call does.
+_editor() {
+  mkdir -p "$(dirname "$1")"
+  {
+    # shellcheck disable=SC2016 # The fake expands these when it runs.
+    printf '#!/usr/bin/env bash\nprintf "%%s %%s\\n" "%s" "$*" >>"$CALLS"\n' "$2"
+    cat
+  } >"$1"
+  chmod +x "$1"
+}
+
+_server() {
+  _editor "$servers/$1/server/bin/code-server" "$1"
+  printf '{"version":"%s"}\n' "$2" >"$servers/$1/server/product.json"
+}
+
+# Run the tool; its status is in rc, its warnings are in warnings.
+_run() {
+  rc=0
+  CALLS="$calls" PATH="$home/bin:$PATH" XDG_CACHE_HOME="$home/cache" \
+    python3 "$ROOT/bin/vscode-exts" --home "$home" --manifest "$home/extensions.toml" \
+    >"$home/out" 2>"$home/err" || rc=$?
+  warnings=$(cat "$home/err")
+}
+
+_count() {
+  grep -c -- "$1" "$calls" || true
+}
+
+_assert_local_installs() {
+  _assert_eq "$1: the run is not an error" 0 "$rc"
+  _assert_eq "$1: the other profile still gets its extensions" \
+    2 "$(_count '^local .*--install-extension ')"
+}
+
+_case locks
+_server Stable-one 1.100.0 </dev/null
+mkdir -p "$home/cache/vscode-exts/locks"
+lock=$(
+  python3 - "$ROOT/lib" "$home/.vscode-server/extensions" <<'PY'
+import hashlib
+import sys
+
+print(hashlib.sha256(sys.argv[2].encode()).hexdigest()[:24] + ".lock")
+PY
+)
+mkdir "$home/cache/vscode-exts/locks/$lock"
+_run
+_assert_local_installs "unusable lock"
+_assert_contains "unusable lock: the warning names profile and file" "$lock" "$warnings"
+_assert_eq "unusable lock: nothing is installed without it" \
+  0 "$(_count '^Stable-one .*--install-extension ')"
+
+_case folder
+_server Stable-one 1.100.0 </dev/null
+printf 'not a folder\n' >"$home/.vscode-server/extensions"
+_run
+_assert_local_installs "unusable extension folder"
+_assert_contains "unusable extension folder: the warning names profile and folder" \
+  "a-remote: " "$warnings"
+_assert_eq "unusable extension folder: one warning is enough" \
+  1 "$(wc -l <"$home/err" | tr -d ' ')"
+
+_case bytes
+_server Stable-one 1.100.0 <<'SH'
+printf 'odd \204 bytes\n' >&2
+SH
+_run
+_assert_local_installs "output that is not UTF-8"
+
+# A server that is damaged or not complete must not hide a working one.
+_case servers
+_server Stable-one 1.100.0 </dev/null
+_server Stable-list 1.101.0 </dev/null
+printf '[]\n' >"$servers/Stable-list/server/product.json"
+_server Stable-bytes 1.101.0 </dev/null
+printf '{"version":"\204"}\n' >"$servers/Stable-bytes/server/product.json"
+_server Stable-new.staging-0f3a 1.102.0 <<'SH'
+exit 127
+SH
+# The folder of older servers cannot be read (root can read it, and finds it empty).
+mkdir "$home/.vscode-server/bin"
+chmod 000 "$home/.vscode-server/bin"
+_run
+chmod 700 "$home/.vscode-server/bin"
+_assert_eq "odd servers: the run is not an error" 0 "$rc"
+_assert_eq "odd servers: no warning" "" "$warnings"
+_assert_eq "odd servers: the newest complete one installs" \
+  2 "$(_count '^Stable-one .*--install-extension ')"
+_assert_eq "odd servers: one that is still unpacked is not started" \
+  0 "$(_count '^Stable-new')"
+
+# The texts below are the ones that VS Code prints.
+_case reason
+_editor "$home/bin/code" local <<'SH'
+case "$*" in
+  *"--install-extension example.one")
+    printf 'Installing extensions...\n'
+    printf '%s\n' "Error while installing extension example.one: getaddrinfo ENOTFOUND gallery" \
+      "    at ClientRequest.<anonymous> (node:events:519:28)" \
+      "Failed Installing Extensions: example.one" \
+      "(node:4242) [DEP0169] DeprecationWarning: url.parse() is deprecated" \
+      '(Use `Code --trace-deprecation ...` to show where the warning was created)' >&2
+    exit 1
+    ;;
+  *"--install-extension example.two")
+    printf '%s\n' "Extension 'example.two' not found." \
+      "Make sure you use the full extension ID, including the publisher, e.g.: a.b" \
+      "Failed Installing Extensions: example.two" >&2
+    exit 1
+    ;;
+esac
+SH
+_run
+_assert_eq "failed installs: the run is not an error" 0 "$rc"
+_assert_eq "failed installs: each warning gives the cause" \
+  "warning: b-local: failed to install example.one: Error while installing extension example.one: getaddrinfo ENOTFOUND gallery
+warning: b-local: failed to install example.two: Extension 'example.two' not found." "$warnings"
+
+_case summary
+_editor "$home/bin/code" local <<'SH'
+case "$*" in *--install-extension*) printf 'Failed Installing Extensions: x\n' >&2; exit 1 ;; esac
+SH
+_run
+_assert_contains "failed installs: the summary is shown when there is nothing else" \
+  "example.one: Failed Installing Extensions: x" "$warnings"
+
+_case silent
+_editor "$home/bin/code" local <<'SH'
+case "$*" in *--install-extension*) exit 7 ;; esac
+SH
+_run
+_assert_contains "failed installs: a silent failure shows its status" \
+  "failed to install example.two: exit 7" "$warnings"
+
+_case control
+_editor "$home/bin/code" local <<'SH'
+case "$*" in
+  *--install-extension*) printf 'red \033[31mtext\033]0;title\007 and \033cmore\r\n' >&2; exit 1 ;;
+esac
+SH
+_run
+_assert_eq "warnings: output of the editor cannot control the terminal" \
+  "warning: b-local: failed to install example.one: red  text  and  cmore" \
+  "$(head -n 1 "$home/err")"
+
+printf '[bundle.common]\nextensions = ["example.\204"]\n' >"$home/extensions.toml"
+_run
+_assert_eq "manifest: bytes that are not UTF-8 are a configuration error" 2 "$rc"
+_assert_contains "manifest: the error names the file" "$home/extensions.toml" "$warnings"
+
+_test_summary

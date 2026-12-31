@@ -32,6 +32,18 @@ SUPPORTED_CHANNELS = {"stable", "insiders"}
 SUPPORTED_SCOPES = {"local", "remote"}
 DEFAULT_CLI_TIMEOUT_SECONDS = 300.0
 
+# Error output that VS Code prints beside the cause of a failure: a summary that
+# only repeats the extension ID, a usage hint, stack frames, and Node's own
+# deprecation notices.
+UNINFORMATIVE_ERROR_RE = re.compile(
+    r"Failed Installing Extensions:|Make sure you use the full extension ID"
+    r"|at |\(node:\d+\)|\(Use `"
+)
+# Escape sequences and other control characters in output that is shown again.
+CONTROL_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?|\x1b\[[0-?]*[ -/]*[@-~]|[\x00-\x1f\x7f-\x9f]"
+)
+
 
 @dataclasses.dataclass(frozen=True)
 class ExtensionSpec:
@@ -102,7 +114,9 @@ class ProfileFragment:
 
 
 def warn(message: str) -> None:
-    print(f"warning: {message}", file=sys.stderr)
+    """Print one warning line; it may quote output that came from the network."""
+
+    print(f"warning: {CONTROL_RE.sub(' ', message)}", file=sys.stderr)
 
 
 def _xdg_config_home(env: Mapping[str, str] = os.environ) -> Path | None:
@@ -194,7 +208,7 @@ def _load_toml(path: Path) -> dict[str, object]:
     try:
         with path.open("rb") as handle:
             data = tomllib.load(handle)
-    except tomllib.TOMLDecodeError as exc:
+    except ValueError as exc:  # TOMLDecodeError, or bytes that are not UTF-8.
         raise ManifestError(f"{path}: invalid TOML: {exc}") from exc
     except OSError as exc:
         raise ManifestError(f"{path}: {exc}") from exc
@@ -565,7 +579,8 @@ def _can_run_windows_cmd(command_path: Path) -> bool:
             [str(command_path), "/D", "/C", "exit 0"],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             stdin=subprocess.DEVNULL,
             **kwargs,
@@ -588,7 +603,8 @@ def _windows_env_path(name: str) -> Path | None:
             [str(command_path), "/D", "/C", f"set {name}"],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
             stdin=subprocess.DEVNULL,
             **kwargs,
@@ -606,7 +622,9 @@ def _windows_env_path(name: str) -> Path | None:
     if not value:
         return None
     converted = _wslpath(value)
-    if converted is not None:
+    # cmd.exe answers in an old code page, so a name with other letters may be
+    # damaged here. Use only a folder that exists: ours is created in it later.
+    if converted is not None and converted.is_dir():
         return converted
     return None
 
@@ -634,7 +652,8 @@ def _wslpath(value: str) -> Path | None:
             [command, value],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -674,7 +693,8 @@ def _wslpath_windows(path: Path) -> str | None:
             [command, "-w", str(path)],
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=5,
         )
     except (OSError, subprocess.TimeoutExpired):
@@ -724,40 +744,20 @@ def _resolve_remote_target(profile: Profile, home: Path) -> Target | None:
         root = home / ".vscode-server-insiders"
         pattern = "Insiders-*"
 
-    server_root = root / "cli" / "servers"
-    candidates: list[Candidate] = []
-    for install in server_root.glob(pattern):
-        server = install / "server"
-        command = server / "bin" / "code-server"
-        product = server / "product.json"
-        # Do not use server/bin/remote-cli/code here. That shim needs VS Code
-        # terminal/IPC context and fails from the normal shells and cron jobs
-        # that run `dot update` on remote hosts. The server's `code-server`
-        # binary supports extension management directly when pointed at the
-        # shared server extension directory.
-        if not command.is_file() or not os.access(command, os.X_OK) or not product.is_file():
-            continue
-        candidates.append(
-            Candidate(
-                command=(str(command),),
-                version=_product_version(product),
-                mtime=server.stat().st_mtime,
-            )
-        )
+    # VS Code unpacks a new server into `<name>.staging-<id>` and renames it when
+    # it is complete, so a staging folder is never a usable install.
+    servers = [
+        install / "server"
+        for install in (root / "cli" / "servers").glob(pattern)
+        if ".staging" not in install.name
+    ]
     legacy_server_root = root / "bin"
-    if legacy_server_root.is_dir():
-        for server in legacy_server_root.iterdir():
-            command = server / "bin" / "code-server"
-            product = server / "product.json"
-            if not command.is_file() or not os.access(command, os.X_OK) or not product.is_file():
-                continue
-            candidates.append(
-                Candidate(
-                    command=(str(command),),
-                    version=_product_version(product),
-                    mtime=server.stat().st_mtime,
-                )
-            )
+    # An unreadable old folder is no reason to ignore the servers in the new one.
+    with contextlib.suppress(OSError):
+        servers.extend(legacy_server_root.iterdir())
+    candidates = [
+        candidate for server in servers if (candidate := _server_candidate(server)) is not None
+    ]
 
     for candidate in sorted(
         candidates,
@@ -774,12 +774,33 @@ def _resolve_remote_target(profile: Profile, home: Path) -> Target | None:
     return None
 
 
+def _server_candidate(server: Path) -> Candidate | None:
+    """Return the runnable VS Code Server in a folder, or None."""
+
+    # Do not use server/bin/remote-cli/code here. That shim needs VS Code
+    # terminal/IPC context and fails from the normal shells and cron jobs
+    # that run `dot update` on remote hosts. The server's `code-server`
+    # binary supports extension management directly when pointed at the
+    # shared server extension directory.
+    command = server / "bin" / "code-server"
+    product = server / "product.json"
+    try:
+        if not command.is_file() or not os.access(command, os.X_OK) or not product.is_file():
+            return None
+        mtime = server.stat().st_mtime
+    except OSError:
+        # Unreadable, or removed by VS Code meanwhile: the others still count.
+        return None
+    return Candidate(command=(str(command),), version=_product_version(product), mtime=mtime)
+
+
 def _product_version(path: Path) -> tuple[int, ...]:
     try:
         with path.open(encoding="utf-8") as handle:
-            version = json.load(handle).get("version", "")
-    except (OSError, json.JSONDecodeError):
+            product = json.load(handle)
+    except (OSError, ValueError):
         return ()
+    version = product.get("version") if isinstance(product, dict) else None
     if not isinstance(version, str):
         return ()
     parts: list[int] = []
@@ -952,7 +973,8 @@ def _run_code(target: Target, args: list[str]) -> subprocess.CompletedProcess[st
             command,
             check=False,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=_cli_timeout_seconds(),
             env=env,
             cwd=target.cwd,
@@ -984,8 +1006,14 @@ def _cli_timeout_seconds() -> float:
 
 
 def _stderr_summary(result: subprocess.CompletedProcess[str]) -> str:
-    text = (result.stderr or result.stdout or f"exit {result.returncode}").strip()
-    return text.splitlines()[-1] if text else f"exit {result.returncode}"
+    """Return the line of a failed command's output that names the cause."""
+
+    lines = [line.strip() for line in (result.stderr.strip() or result.stdout).splitlines()]
+    lines = [line for line in lines if line]
+    if not lines:
+        return f"exit {result.returncode}"
+    causes = [line for line in lines if not UNINFORMATIVE_ERROR_RE.match(line)]
+    return (causes or lines)[-1]
 
 
 def run(manifests: Sequence[Path], home: Path) -> int:
@@ -996,10 +1024,14 @@ def run(manifests: Sequence[Path], home: Path) -> int:
         return 2
 
     for profile in profiles:
-        target = resolve_target(profile, home)
-        if target is None:
-            continue
-        install_profile(target)
+        # A folder or lock that cannot be used is a state of this machine, like a
+        # missing editor: name it, and go on with the other targets.
+        try:
+            target = resolve_target(profile, home)
+            if target is not None:
+                install_profile(target)
+        except OSError as exc:
+            warn(f"{profile.name}: {exc}; skipping")
     return 0
 
 

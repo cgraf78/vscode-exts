@@ -7,7 +7,7 @@ TEST_DIR=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(cd "$TEST_DIR/.." && pwd)
 status=0
 
-for suite in vscode-exts-test install-test; do
+for suite in vscode-exts-test failures-test install-test; do
   bash "$TEST_DIR/$suite" || status=$?
 done
 python3 - \
